@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-serde = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 steppe = "0.4"
+tempfile = "3"
 thiserror = "2"
 ureq = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 indicatif = "0.18"
