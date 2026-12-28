@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -6,15 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use steppe::{NoProgress, Progress, VariableNameStep};
+use steppe::{NoProgress, Progress, Step};
 
 use super::error::DownloadError;
+use super::progress::{DownloadHandle, ProgressTracker};
 use super::settings::DownloadSettings;
 
-/// Identifier assigned to a task when it is queued.
+/// Identifier assigned to a download within its pool.
 pub type DownloadTaskId = u64;
 
-/// Where a queued response body should be stored.
+/// Where a response body should be stored.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DownloadDestination {
     /// Keep the complete response in memory.
@@ -146,6 +148,17 @@ struct DownloadTask {
     url: String,
     destination: DownloadDestination,
     validator: Validator,
+}
+
+impl DownloadTask {
+    fn unvalidated(id: DownloadTaskId, url: String, destination: DownloadDestination) -> Self {
+        Self {
+            id,
+            url,
+            destination,
+            validator: Box::new(|_| Ok(())),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -407,8 +420,7 @@ impl<P: Progress> DownloadPool<P> {
 
     fn run_task(&self, task: DownloadTask) -> Result<DownloadResult, DownloadError> {
         // No queue lock is held while a task or its validator runs.
-        catch_unwind(AssertUnwindSafe(|| self.download_task(task)))
-            .unwrap_or(Err(DownloadError::WorkerPanic))
+        catch_worker_panic(|| self.download_task(task, None))
     }
 
     fn download_one(
@@ -418,12 +430,7 @@ impl<P: Progress> DownloadPool<P> {
     ) -> Result<DownloadResult, DownloadError> {
         let mut queue = self.queue();
         let id = queue.next_id();
-        let task = DownloadTask {
-            id,
-            url,
-            destination,
-            validator: Box::new(|_| Ok(())),
-        };
+        let task = DownloadTask::unvalidated(id, url, destination);
         // A nested request must not take results from the caller's queue.
         if queue.running {
             drop(queue);
@@ -455,7 +462,27 @@ impl<P: Progress> DownloadPool<P> {
             .ok_or_else(|| DownloadError::validation("file task produced no path"))
     }
 
-    fn download_task(&self, task: DownloadTask) -> Result<DownloadResult, DownloadError> {
+    /// Start one background download without draining the queue.
+    ///
+    /// Uses this pool's HTTP agent, settings and steppe progress sink. The
+    /// returned handle tracks only this transfer. It runs on a dedicated
+    /// thread outside the queue's worker limit.
+    pub fn download_with_progress(
+        &self,
+        url: impl Into<String>,
+        destination: impl Into<DownloadDestination>,
+    ) -> DownloadHandle {
+        let id = self.queue().next_id();
+        let task = DownloadTask::unvalidated(id, url.into(), destination.into());
+        let pool = self.clone();
+        DownloadHandle::start(id, move |tracker| pool.download_task(task, Some(tracker)))
+    }
+
+    fn download_task(
+        &self,
+        task: DownloadTask,
+        tracker: Option<&ProgressTracker>,
+    ) -> Result<DownloadResult, DownloadError> {
         if task.url.trim().is_empty() {
             return Err(DownloadError::EmptyUrl);
         }
@@ -470,20 +497,35 @@ impl<P: Progress> DownloadPool<P> {
             return Err(DownloadError::HttpStatus(status.as_u16()));
         }
         let expected = response.body().content_length();
-        let result = match task.destination {
+        if let Some(tracker) = tracker {
+            // ureq treats Content-Length: 0 as no body. Keep an explicit
+            // zero distinct from an unknown decoded length.
+            let total = expected.or_else(|| {
+                let headers = response.headers();
+                (!headers.contains_key("transfer-encoding")
+                    && headers.get("content-length").is_some_and(|v| v == "0"))
+                .then_some(0)
+            });
+            tracker.begin_body(total);
+        }
+        let mut copy = |writer: &mut dyn Write| {
+            copy_body(
+                &mut response.body_mut().as_reader(),
+                writer,
+                self,
+                task.id,
+                expected,
+                tracker,
+            )
+        };
+        let (output, bytes_downloaded) = match task.destination {
             DownloadDestination::Memory => {
                 let capacity = expected
                     .and_then(|length| usize::try_from(length).ok())
                     .unwrap_or(0);
                 let mut bytes = Vec::with_capacity(capacity);
-                let mut reader = response.body_mut().as_reader();
-                let copied = copy_body(&mut reader, &mut bytes, self, task.id, expected)?;
-                DownloadResult {
-                    id: task.id,
-                    url: task.url,
-                    output: DownloadOutput::Memory(bytes),
-                    bytes_downloaded: copied,
-                }
+                let copied = copy(&mut bytes)?;
+                (DownloadOutput::Memory(bytes), copied)
             }
             DownloadDestination::File(path) => {
                 if let Some(parent) = path
@@ -493,22 +535,20 @@ impl<P: Progress> DownloadPool<P> {
                     fs::create_dir_all(parent)?;
                 }
                 let mut file = File::create(&path)?;
-                let copy_result = {
-                    let mut reader = response.body_mut().as_reader();
-                    copy_body(&mut reader, &mut file, self, task.id, expected)
-                };
-                if let Err(error) = copy_result {
+                // A pool's progress sink can panic after a partial write.
+                let copied = catch_worker_panic(|| copy(&mut file));
+                drop(file);
+                let copied = copied.inspect_err(|_| {
                     let _ = fs::remove_file(&path);
-                    return Err(error);
-                }
-                file.flush()?;
-                DownloadResult {
-                    id: task.id,
-                    url: task.url,
-                    output: DownloadOutput::File(path),
-                    bytes_downloaded: copy_result.expect("copy result was checked above"),
-                }
+                })?;
+                (DownloadOutput::File(path), copied)
             }
+        };
+        let result = DownloadResult {
+            id: task.id,
+            url: task.url,
+            output,
+            bytes_downloaded,
         };
         (task.validator)(&result)?;
         Ok(result)
@@ -524,6 +564,36 @@ pub fn download_to_file(
     path: impl Into<PathBuf>,
 ) -> Result<PathBuf, DownloadError> {
     DownloadPool::<NoProgress>::new().download_to_file(url, path)
+}
+
+/// Start a background download to a path or [`DownloadDestination::Memory`].
+///
+/// Returns immediately. Each successful write reports a steppe update to
+/// the handle. Use [`DownloadHandle::wait`] to obtain the output or error.
+/// An existing destination file is truncated when the body transfer starts.
+///
+/// ```no_run
+/// use std::{thread, time::Duration};
+/// use zephyr_core::api::download::{DownloadError, download_with_progress};
+///
+/// # fn main() -> Result<(), DownloadError> {
+/// let download = download_with_progress("https://example.org/file.zip", "file.zip");
+/// while !download.is_finished() {
+///     let p = download.progress();
+///     let total = p.total_bytes.map_or_else(|| "?".to_owned(), |n| n.to_string());
+///     println!("{}/{total} bytes, {:.1} KiB/s", p.bytes_downloaded, p.bytes_per_second / 1024.0);
+///     thread::sleep(Duration::from_millis(200));
+/// }
+/// let result = download.wait()?;
+/// println!("Saved {} bytes", result.bytes_downloaded);
+/// # Ok(())
+/// # }
+/// ```
+pub fn download_with_progress(
+    url: impl Into<String>,
+    destination: impl Into<DownloadDestination>,
+) -> DownloadHandle {
+    DownloadPool::new().download_with_progress(url, destination)
 }
 
 fn normalize_settings(mut settings: DownloadSettings) -> DownloadSettings {
@@ -547,18 +617,31 @@ fn build_agent(settings: &DownloadSettings) -> ureq::Agent {
     ureq::Agent::new_with_config(builder.build())
 }
 
-fn copy_body<R, W, P>(
-    reader: &mut R,
-    writer: &mut W,
+pub(super) fn catch_worker_panic<T>(
+    run: impl FnOnce() -> Result<T, DownloadError>,
+) -> Result<T, DownloadError> {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(DownloadError::WorkerPanic))
+}
+
+fn copy_body<P: Progress>(
+    reader: &mut impl Read,
+    writer: &mut dyn Write,
     pool: &DownloadPool<P>,
     task_id: DownloadTaskId,
     expected: Option<u64>,
-) -> Result<u64, DownloadError>
-where
-    R: Read,
-    W: Write,
-    P: Progress,
-{
+    tracker: Option<&ProgressTracker>,
+) -> Result<u64, DownloadError> {
+    let report = |current, total| {
+        let step = DownloadProgressStep {
+            task_id,
+            current,
+            total,
+        };
+        if let Some(tracker) = tracker {
+            tracker.update(step);
+        }
+        pool.inner.progress.update(step);
+    };
     let mut buffer = vec![0_u8; pool.inner.settings.chunk_size];
     let mut copied = 0_u64;
     loop {
@@ -571,27 +654,35 @@ where
         let total = expected
             .unwrap_or_else(|| copied.saturating_add(1))
             .max(copied);
-        pool.inner
-            .progress
-            .update(VariableNameStep::<DownloadProgressStep>::new(
-                format!("download {task_id}"),
-                copied,
-                total,
-            ));
+        report(copied, total);
     }
+    writer.flush()?;
     if let Some(total) = expected {
-        pool.inner
-            .progress
-            .update(VariableNameStep::<DownloadProgressStep>::new(
-                format!("download {task_id}"),
-                copied.min(total),
-                total,
-            ));
+        report(copied.min(total), total);
     }
     Ok(copied)
 }
 
-enum DownloadProgressStep {}
+#[derive(Clone, Copy)]
+struct DownloadProgressStep {
+    task_id: DownloadTaskId,
+    current: u64,
+    total: u64,
+}
+
+impl Step for DownloadProgressStep {
+    fn name(&self) -> Cow<'static, str> {
+        format!("download {}", self.task_id).into()
+    }
+
+    fn current(&self) -> u64 {
+        self.current
+    }
+
+    fn total(&self) -> u64 {
+        self.total
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -778,6 +869,87 @@ mod tests {
             assert!(results[2].1.is_ok());
             server.join().expect("server should finish");
         }
+    }
+
+    #[test]
+    fn live_progress_is_scoped_to_one_download_and_leaves_the_queue_alone() {
+        #[derive(Clone, Default)]
+        struct Steps(Arc<Mutex<Vec<(String, u64, u64)>>>);
+        impl Progress for Steps {
+            fn update(&self, step: impl Step) {
+                self.0.lock().unwrap().push((
+                    step.name().into_owned(),
+                    step.current(),
+                    step.total(),
+                ));
+            }
+        }
+
+        let (base_url, server) = test_server(2);
+        let steps = Steps::default();
+        let pool = DownloadPool::with_settings_and_progress(
+            DownloadSettings::new().with_chunk_size(2),
+            steps.clone(),
+        );
+        let queued = pool.add_memory_task(format!("{base_url}/second"), |_| true);
+        let handle =
+            pool.download_with_progress(format!("{base_url}/first"), DownloadDestination::Memory);
+        let id = handle.progress().id;
+        let result = handle.wait().unwrap();
+
+        assert_eq!(result.as_bytes(), Some(b"first".as_slice()));
+        assert_eq!(result.id, id);
+        assert_ne!(queued, result.id);
+        assert_eq!(pool.pending_tasks(), 1);
+        let updates = steps.0.lock().unwrap().clone();
+        let name = format!("download {id}");
+        assert!(updates.len() >= 3);
+        assert!(
+            updates
+                .iter()
+                .all(|(n, _, total)| n == &name && *total == 5)
+        );
+        assert!(updates[0].1 <= 2);
+        assert_eq!(updates.last().unwrap().1, result.bytes_downloaded);
+        assert_eq!(pool.download().unwrap()[0].id, queued);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn background_download_returns_request_errors_from_wait() {
+        let (base_url, server) = test_server(1);
+        let missing =
+            download_with_progress(format!("{base_url}/missing"), DownloadDestination::Memory);
+        let empty = download_with_progress("", DownloadDestination::Memory);
+        assert!(matches!(
+            missing.wait(),
+            Err(DownloadError::HttpStatus(404))
+        ));
+        assert!(matches!(empty.wait(), Err(DownloadError::EmptyUrl)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn progress_panic_does_not_leave_a_partial_file() {
+        struct BrokenProgress;
+        impl Progress for BrokenProgress {
+            fn update(&self, _: impl Step) {
+                panic!("progress receiver dropped");
+            }
+        }
+
+        let (base_url, server) = test_server(1);
+        let pool = DownloadPool::with_settings_and_progress(
+            DownloadSettings::new().with_chunk_size(2),
+            BrokenProgress,
+        );
+        let path = std::env::temp_dir().join(format!("zephyr-panic-{}.bin", std::process::id()));
+        let result = pool
+            .download_with_progress(format!("{base_url}/first"), &path)
+            .wait();
+        server.join().unwrap();
+        assert!(matches!(result, Err(DownloadError::WorkerPanic)));
+        assert!(!path.exists());
     }
 
     #[test]
