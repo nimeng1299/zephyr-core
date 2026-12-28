@@ -1,3 +1,54 @@
+//! 用 [`DownloadPool`] 管理下载队列，将响应保存到内存或文件，并逐项校验结果。
+//!
+//! # 在同一队列中下载到不同位置
+//!
+//! [`DownloadPool::add_memory_task`] 和 [`DownloadPool::add_file_task`] 将任务加入队列，
+//! 返回池内唯一的 [`DownloadTaskId`]。下面先添加两个任务，再调用 [`DownloadPool::download`]
+//! 执行下载。文件任务会自动创建父目录，开始写入时会清空已有的同名文件。
+//!
+//! ```no_run
+//! use zephyr_core::api::download::{DownloadError, DownloadOutput, DownloadPool};
+//!
+//! fn main() -> Result<(), DownloadError> {
+//!     let pool = DownloadPool::new();
+//!     let url = "https://piston-meta.mojang.com/mc/game/version_manifest.json";
+//!     pool.add_memory_task(url, |result| result.bytes_downloaded > 0);
+//!     pool.add_file_task("https://example.org/", "downloads/index.html", |page| {
+//!         page.bytes_downloaded > 0
+//!     });
+//!
+//!     for result in pool.download()? {
+//!         match result.output {
+//!             DownloadOutput::Memory(bytes) => println!("版本清单共 {} 字节", bytes.len()),
+//!             DownloadOutput::File(path) => println!("网页已保存到 {}", path.display()),
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 下载池默认按顺序执行任务，可以用 [`DownloadSettings::with_parallelism`] 设置并发数。
+//! 即使并发执行，[`DownloadPool::download_results`] 也会在整批结束后按入队顺序
+//! 返回每个任务的 ID 和结果。[`DownloadPool::download`] 在整批成功时返回所有结果，
+//! 有失败时只返回入队顺序中的第一个错误。
+//!
+//! # 下载期间可以做什么
+//!
+//! - **查看进度**。用 [`DownloadPool::with_progress`] 注册 [`steppe::Progress`]，
+//!   每写入一块数据就能收到该任务的字节进度。
+//! - **校验内容**。每个任务写完后立即调用校验函数。可以用 [`DownloadResult::as_bytes`]
+//!   借用内存中的数据，或用 [`DownloadResult::path`] 获取文件路径。返回 `false` 或
+//!   `Err` 表示校验失败。需要自定义错误信息时可以返回 `Result<(), String>`。
+//! - **追加任务**。克隆下载池会共享同一队列。校验回调通过克隆的池追加的任务也会在本批执行。
+//!   [`DownloadPool::pending_tasks`] 只统计尚未出队的任务，返回零时仍可能有任务正在下载。
+//!
+//! # 单独下载
+//!
+//! [`download_to_memory`] 和 [`download_to_file`] 各自创建独立的下载池。
+//! 如果调用已有池的同名方法，空闲的池会一并执行等待中的任务，但只返回本次请求的结果。
+//! [`DownloadPool::download_with_progress`] 会单独启动后台线程，直接返回 [`DownloadHandle`]，
+//! 无需调用 `download()`。
+
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File};

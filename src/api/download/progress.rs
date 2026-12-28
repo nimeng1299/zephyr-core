@@ -1,3 +1,42 @@
+//! 跟踪单个后台下载的状态、传输速度和预计剩余时间。
+//!
+//! [`download_with_progress`](super::download_with_progress) 启动下载并返回 [`DownloadHandle`]。
+//! 调用 [`DownloadHandle::progress`] 可读取最新的 [`DownloadProgress`] 快照，无需等待下一块数据。
+//! [`DownloadStatus`] 初始为 `Connecting`，开始读取响应体时变为 `Downloading`。
+//! 成功时状态为 `Completed`，任何阶段出错都会变为 `Failed`。
+//!
+//! # 显示速度和预计剩余时间
+//!
+//! 下载过程中，若总大小未知，[`DownloadProgress::percent`] 和 [`DownloadProgress::eta`]
+//! 都返回 `None`。如果速度仍为零，也无法估算剩余时间。此时可以只显示已写入的字节数和速度。
+//!
+//! ```no_run
+//! use std::{thread, time::Duration};
+//! use zephyr_core::api::download::{DownloadDestination, DownloadError, download_with_progress};
+//!
+//! fn main() -> Result<(), DownloadError> {
+//!     let url = "https://piston-meta.mojang.com/mc/game/version_manifest.json";
+//!     let handle = download_with_progress(url, DownloadDestination::Memory);
+//!     while !handle.is_finished() {
+//!         let progress = handle.progress();
+//!         let speed = progress.bytes_per_second / 1024.0;
+//!         let bytes = progress.bytes_downloaded;
+//!         match progress.eta() {
+//!             Some(eta) => println!("{bytes} 字节，{speed:.1} KiB/s，预计剩余 {eta:.1?}"),
+//!             None => println!("{bytes} 字节，{speed:.1} KiB/s"),
+//!         }
+//!         thread::sleep(Duration::from_millis(200));
+//!     }
+//!     let result = handle.wait()?;
+//!     println!("版本清单共 {} 字节", result.bytes_downloaded);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 成功和失败都会使 [`DownloadHandle::is_finished`] 返回 `true`。
+//! [`DownloadHandle::wait`] 会消耗句柄，等待后台线程结束并返回下载结果或错误。
+//! 直接丢弃句柄不会取消下载，但会丢失最终结果。
+
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};

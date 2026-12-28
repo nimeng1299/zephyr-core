@@ -1,3 +1,34 @@
+//! 配置下载池的并发数、缓冲区大小、请求超时和 `User-Agent`。
+//!
+//! 从 [`DownloadSettings::new`] 的默认配置开始，只需设置想调整的选项。
+//!
+//! | 选项 | 默认值 | 作用 |
+//! | --- | --- | --- |
+//! | `parallelism` | `1` | 队列中同时执行的任务数上限，默认串行下载 |
+//! | `chunk_size` | 64 KiB | 每个下载任务读取响应体时使用的缓冲区大小，单位为字节 |
+//! | `timeout` | `None` | 单次 HTTP 请求的总超时，包含读取响应体的时间，默认不设置 |
+//! | `user_agent` | `None` | 自定义请求头，默认使用 `ureq` 的设置 |
+//!
+//! 创建下载池时，值为 `0` 的 `parallelism` 或 `chunk_size` 会恢复为各自的默认值。
+//! [`DownloadPool::download_with_progress`](super::pool::DownloadPool::download_with_progress)
+//! 启动的独立下载沿用池的请求和缓冲区设置，但不受队列并发数限制。
+//!
+//! # 创建最多同时下载 4 个文件的下载池
+//!
+//! ```
+//! use std::time::Duration;
+//! use zephyr_core::api::download::{DownloadPool, DownloadSettings};
+//!
+//! let settings = DownloadSettings::new()
+//!     .with_parallelism(4)
+//!     .with_chunk_size(128 * 1024)
+//!     .with_timeout(Duration::from_secs(30))
+//!     .with_user_agent("zephyr-example/1.0");
+//!
+//! let pool = DownloadPool::with_settings(settings);
+//! assert_eq!(pool.pending_tasks(), 0);
+//! ```
+
 use std::time::Duration;
 
 /// Configuration shared by all tasks in a [`DownloadPool`](super::pool::DownloadPool).
