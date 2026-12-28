@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 
 use steppe::{NoProgress, Progress, VariableNameStep};
 
@@ -137,6 +139,7 @@ impl<E: std::fmt::Display> IntoDownloadValidation for Result<bool, E> {
 }
 
 type Validator = Box<dyn FnOnce(&DownloadResult) -> Result<(), DownloadError> + Send + 'static>;
+type TaskResults = Vec<(DownloadTaskId, Result<DownloadResult, DownloadError>)>;
 
 struct DownloadTask {
     id: DownloadTaskId,
@@ -145,12 +148,26 @@ struct DownloadTask {
     validator: Validator,
 }
 
+#[derive(Default)]
+struct DownloadQueue {
+    next_id: DownloadTaskId,
+    tasks: VecDeque<DownloadTask>,
+    running: bool,
+}
+
+impl DownloadQueue {
+    fn next_id(&mut self) -> DownloadTaskId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
 struct PoolInner<P> {
     agent: ureq::Agent,
     progress: P,
     settings: DownloadSettings,
-    next_id: std::sync::atomic::AtomicU64,
-    tasks: Mutex<VecDeque<DownloadTask>>,
+    queue: Mutex<DownloadQueue>,
 }
 
 /// A synchronous queue of downloads. Clones share the queue, so a task can be
@@ -198,8 +215,7 @@ impl<P: Progress> DownloadPool<P> {
                 agent: build_agent(&settings),
                 progress,
                 settings,
-                next_id: std::sync::atomic::AtomicU64::new(0),
-                tasks: Mutex::new(VecDeque::new()),
+                queue: Mutex::default(),
             }),
         }
     }
@@ -217,22 +233,25 @@ impl<P: Progress> DownloadPool<P> {
         F: FnOnce(&DownloadResult) -> V + Send + 'static,
         V: IntoDownloadValidation + 'static,
     {
-        let id = self
-            .inner
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let task = DownloadTask {
+        let url = url.into();
+        let destination = destination.into();
+        // Assign the ID under the queue lock so it also records insertion order.
+        let mut queue = self.queue();
+        let id = queue.next_id();
+        queue.tasks.push_back(DownloadTask {
             id,
-            url: url.into(),
-            destination: destination.into(),
+            url,
+            destination,
             validator: Box::new(move |result| validator(result).into_download_validation()),
-        };
+        });
+        id
+    }
+
+    fn queue(&self) -> MutexGuard<'_, DownloadQueue> {
         self.inner
-            .tasks
+            .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_back(task);
-        id
     }
 
     /// Queue a task whose validator receives bytes for both destination types.
@@ -304,61 +323,135 @@ impl<P: Progress> DownloadPool<P> {
     }
 
     pub fn pending_tasks(&self) -> usize {
-        self.inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+        self.queue().tasks.len()
     }
 
     pub fn clear(&self) {
-        self.inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.queue().tasks.clear();
     }
 
-    /// Run the queue synchronously. Tasks appended by a clone before the queue
-    /// becomes empty are picked up by this call.
+    /// Drain the queue, then return all successes or the first error in queue order.
+    /// Use [`Self::download_results`] to keep each success and failure separately.
     pub fn download(&self) -> Result<Vec<DownloadResult>, DownloadError> {
-        let mut completed = Vec::new();
-        loop {
-            let task = self
-                .inner
-                .tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop_front();
-            let Some(task) = task else { break };
-            completed.push(self.download_task(task)?);
-        }
-        Ok(completed)
+        self.download_results()
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect()
     }
 
     pub fn download_all(&self) -> Result<Vec<DownloadResult>, DownloadError> {
         self.download()
     }
 
-    pub fn download_to_memory(&self, url: impl Into<String>) -> Result<Vec<u8>, DownloadError> {
-        let id = self.add_task_without_validation(url, DownloadDestination::Memory);
-        self.download()?
+    /// Run every queued task and return its ID and result in queue order.
+    ///
+    /// A failure only affects its own entry. Tasks added by a clone or a
+    /// validator before the queue is drained are included in this call.
+    /// If another call is already draining this pool, that call owns the
+    /// queued results and this call returns an empty vector.
+    pub fn download_results(&self) -> Vec<(DownloadTaskId, Result<DownloadResult, DownloadError>)> {
+        let queue = self.queue();
+        if queue.running {
+            return Vec::new();
+        }
+        self.drain(queue)
+    }
+
+    fn drain<'a>(&'a self, mut queue: MutexGuard<'a, DownloadQueue>) -> TaskResults {
+        queue.running = true;
+        let mut results = Vec::new();
+        while !queue.tasks.is_empty() {
+            let count = self.inner.settings.parallelism.min(queue.tasks.len());
+            if count == 1 {
+                let task = queue.tasks.pop_front().unwrap();
+                drop(queue);
+                results.push((task.id, self.run_task(task)));
+            } else {
+                drop(queue);
+                results.extend(self.run_parallel(count));
+            }
+            queue = self.queue();
+        }
+        queue.running = false;
+        drop(queue);
+        results.sort_unstable_by_key(|(id, _)| *id);
+        results
+    }
+
+    fn run_parallel(&self, count: usize) -> TaskResults {
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 1..count {
+                // The caller can still drain the queue if the OS cannot
+                // allocate another worker.
+                let worker = thread::Builder::new().spawn_scoped(scope, || self.run_worker());
+                let Ok(worker) = worker else { break };
+                workers.push(worker);
+            }
+            let mut results = self.run_worker();
+            for worker in workers {
+                results.extend(worker.join().expect("worker panicked outside a download"));
+            }
+            results
+        })
+    }
+
+    fn run_worker(&self) -> TaskResults {
+        let mut results = Vec::new();
+        loop {
+            let task = self.queue().tasks.pop_front();
+            let Some(task) = task else { return results };
+            results.push((task.id, self.run_task(task)));
+        }
+    }
+
+    fn run_task(&self, task: DownloadTask) -> Result<DownloadResult, DownloadError> {
+        // No queue lock is held while a task or its validator runs.
+        catch_unwind(AssertUnwindSafe(|| self.download_task(task)))
+            .unwrap_or(Err(DownloadError::WorkerPanic))
+    }
+
+    fn download_one(
+        &self,
+        url: String,
+        destination: DownloadDestination,
+    ) -> Result<DownloadResult, DownloadError> {
+        let mut queue = self.queue();
+        let id = queue.next_id();
+        let task = DownloadTask {
+            id,
+            url,
+            destination,
+            validator: Box::new(|_| Ok(())),
+        };
+        // A nested request must not take results from the caller's queue.
+        if queue.running {
+            drop(queue);
+            return self.run_task(task);
+        }
+        queue.tasks.push_back(task);
+        self.drain(queue)
             .into_iter()
-            .find(|result| result.id == id)
-            .and_then(DownloadResult::into_bytes)
+            .find_map(|(task_id, result)| (task_id == id).then_some(result))
+            .ok_or_else(|| DownloadError::validation("task cleared before download"))?
+    }
+
+    /// Return only this request's bytes or error. Also drain the queue if idle.
+    pub fn download_to_memory(&self, url: impl Into<String>) -> Result<Vec<u8>, DownloadError> {
+        self.download_one(url.into(), DownloadDestination::Memory)?
+            .into_bytes()
             .ok_or_else(|| DownloadError::validation("memory task produced no bytes"))
     }
 
+    /// Return only this request's path or error. Also drain the queue if idle.
     pub fn download_to_file(
         &self,
         url: impl Into<String>,
         path: impl Into<PathBuf>,
     ) -> Result<PathBuf, DownloadError> {
-        let id = self.add_task_without_validation(url, path.into());
-        self.download()?
-            .into_iter()
-            .find(|result| result.id == id)
-            .and_then(|result| result.path().map(Path::to_path_buf))
+        self.download_one(url.into(), DownloadDestination::File(path.into()))?
+            .path()
+            .map(Path::to_path_buf)
             .ok_or_else(|| DownloadError::validation("file task produced no path"))
     }
 
@@ -434,6 +527,9 @@ pub fn download_to_file(
 }
 
 fn normalize_settings(mut settings: DownloadSettings) -> DownloadSettings {
+    if settings.parallelism == 0 {
+        settings.parallelism = DownloadSettings::default().parallelism;
+    }
     if settings.chunk_size == 0 {
         settings.chunk_size = DownloadSettings::default().chunk_size;
     }
@@ -501,31 +597,50 @@ enum DownloadProgressStep {}
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::thread;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn test_server(requests: usize) -> (String, thread::JoinHandle<()>) {
+        test_server_with(requests, |_| {})
+    }
+
+    fn test_server_with(
+        requests: usize,
+        before_response: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
         let address = listener.local_addr().expect("read test server address");
         let thread = thread::spawn(move || {
-            for _ in 0..requests {
-                let (mut stream, _) = listener.accept().expect("accept request");
-                let mut request = [0_u8; 1024];
-                let _ = stream.read(&mut request).expect("read request");
-                let request = String::from_utf8_lossy(&request);
-                let body = if request.contains("/second") {
-                    b"second".as_slice()
-                } else {
-                    b"first".as_slice()
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream
-                    .write_all(response.as_bytes())
-                    .expect("write headers");
-                stream.write_all(body).expect("write body");
-            }
+            thread::scope(|scope| {
+                let before_response = &before_response;
+                for _ in 0..requests {
+                    let (mut stream, _) = listener.accept().expect("accept request");
+                    scope.spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        let mut lines = BufReader::new(&stream).lines();
+                        let request = lines.next().unwrap().unwrap();
+                        for line in lines {
+                            if line.unwrap().is_empty() {
+                                break;
+                            }
+                        }
+                        let path = request.split_whitespace().nth(1).unwrap();
+                        before_response(path);
+                        let (status, body) = match path {
+                            "/missing" => ("404 Not Found", ""),
+                            "/second" => ("200 OK", "second"),
+                            "/third" => ("200 OK", "third"),
+                            _ => ("200 OK", "first"),
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ).expect("write response");
+                    });
+                }
+            });
         });
         (format!("http://{address}"), thread)
     }
@@ -587,5 +702,214 @@ mod tests {
         server.join().expect("server should finish");
         assert_eq!(results.len(), 2);
         assert_eq!(results[1].as_bytes(), Some(b"second".as_slice()));
+    }
+
+    #[test]
+    fn download_drains_the_queue_before_reporting_the_first_error() {
+        for parallelism in [1, 2] {
+            let (base_url, server) = test_server(2);
+            let pool =
+                DownloadPool::with_settings(DownloadSettings::new().with_parallelism(parallelism));
+            let completed = Arc::new(AtomicUsize::new(0));
+            pool.add_memory_task(format!("{base_url}/missing"), |_| true);
+            pool.add_memory_task("", |_| true);
+            let count = Arc::clone(&completed);
+            pool.add_memory_task(format!("{base_url}/first"), move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+
+            assert!(matches!(
+                pool.download(),
+                Err(DownloadError::HttpStatus(404))
+            ));
+            assert_eq!(completed.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.pending_tasks(), 0);
+            server.join().expect("server should finish");
+        }
+    }
+
+    #[test]
+    fn results_keep_successes_and_tasks_added_by_a_failing_validator() {
+        let (base_url, server) = test_server(4);
+        let pool = DownloadPool::with_settings(DownloadSettings::new().with_parallelism(2));
+        let first = pool.add_memory_task(format!("{base_url}/first"), |_| true);
+        let missing = pool.add_memory_task(format!("{base_url}/missing"), |_| true);
+        let queue = pool.clone();
+        let rejected = pool.add_memory_task(format!("{base_url}/first"), move |_| {
+            queue.add_memory_task(format!("{base_url}/second"), |_| true);
+            false
+        });
+
+        let results = pool.download_results();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].0, first);
+        assert_eq!(
+            results[0].1.as_ref().unwrap().as_bytes(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(results[1].0, missing);
+        assert!(matches!(results[1].1, Err(DownloadError::HttpStatus(404))));
+        assert_eq!(results[2].0, rejected);
+        assert!(matches!(results[2].1, Err(DownloadError::Validation(_))));
+        assert_eq!(
+            results[3].1.as_ref().unwrap().as_bytes(),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(pool.pending_tasks(), 0);
+        server.join().expect("server should finish");
+    }
+
+    #[test]
+    fn a_panicking_validator_only_fails_its_own_task() {
+        for parallelism in [1, 2] {
+            let (base_url, server) = test_server(3);
+            let pool =
+                DownloadPool::with_settings(DownloadSettings::new().with_parallelism(parallelism));
+            pool.add_memory_task(format!("{base_url}/first"), |_| -> () {
+                panic!("validator panicked");
+            });
+            pool.add_memory_task(format!("{base_url}/second"), |_| true);
+            pool.add_memory_task(format!("{base_url}/first"), |_| true);
+
+            let results = pool.download_results();
+            assert_eq!(results.len(), 3);
+            assert!(matches!(results[0].1, Err(DownloadError::WorkerPanic)));
+            assert!(results[1].1.is_ok());
+            assert!(results[2].1.is_ok());
+            server.join().expect("server should finish");
+        }
+    }
+
+    #[test]
+    fn single_downloads_only_report_their_own_errors() {
+        let (base_url, server) = test_server(3);
+        let pool = DownloadPool::with_settings(DownloadSettings::new().with_parallelism(2));
+        pool.add_memory_task("", |_| true);
+        let bytes = pool
+            .download_to_memory(format!("{base_url}/first"))
+            .unwrap();
+        assert_eq!(bytes, b"first");
+        assert_eq!(pool.pending_tasks(), 0);
+
+        let path =
+            std::env::temp_dir().join(format!("zephyr-isolation-{}.bin", std::process::id()));
+        pool.add_memory_task("", |_| true);
+        let saved = pool
+            .download_to_file(format!("{base_url}/second"), &path)
+            .unwrap();
+        assert_eq!(saved, path);
+        assert_eq!(fs::read(&saved).unwrap(), b"second");
+        fs::remove_file(saved).unwrap();
+
+        pool.add_memory_task("", |_| true);
+        assert!(matches!(
+            pool.download_to_memory(format!("{base_url}/missing")),
+            Err(DownloadError::HttpStatus(404))
+        ));
+        assert_eq!(pool.pending_tasks(), 0);
+        server.join().expect("server should finish");
+    }
+
+    #[test]
+    fn a_nested_download_cannot_consume_another_callers_result() {
+        let (base_url, server) = test_server(3);
+        let pool = DownloadPool::new();
+        let nested = pool.clone();
+        let missing = format!("{base_url}/missing");
+        pool.add_memory_task(format!("{base_url}/first"), move |_| {
+            matches!(
+                nested.download_to_memory(missing),
+                Err(DownloadError::HttpStatus(404))
+            ) && nested.download_results().is_empty()
+        });
+        let second = pool.add_memory_task(format!("{base_url}/second"), |_| true);
+        let results = pool.download().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1].id, second);
+        assert_eq!(results[1].as_bytes(), Some(b"second".as_slice()));
+        server.join().expect("server should finish");
+    }
+
+    #[test]
+    fn a_file_creation_error_does_not_lose_the_next_response() {
+        let (base_url, server) = test_server(2);
+        let pool = DownloadPool::with_settings(DownloadSettings::new().with_parallelism(2));
+        pool.add_file_task(format!("{base_url}/first"), std::env::temp_dir(), |_| true);
+        pool.add_memory_task(format!("{base_url}/second"), |_| true);
+        let results = pool.download_results();
+        assert!(matches!(results[0].1, Err(DownloadError::Io(_))));
+        assert_eq!(
+            results[1].1.as_ref().unwrap().as_bytes(),
+            Some(b"second".as_slice())
+        );
+        server.join().expect("server should finish");
+    }
+
+    #[test]
+    fn a_slow_failure_does_not_hold_up_free_workers() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = Mutex::new(rx);
+        let (base_url, server) = test_server_with(3, move |path| match path {
+            "/missing" => rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("third request should arrive before the first finishes"),
+            "/third" => tx.send(()).unwrap(),
+            _ => (),
+        });
+        let pool = DownloadPool::with_settings(DownloadSettings::new().with_parallelism(2));
+        pool.add_memory_task(format!("{base_url}/missing"), |_| true);
+        pool.add_memory_task(format!("{base_url}/second"), |_| true);
+        pool.add_memory_task(format!("{base_url}/third"), |_| true);
+
+        let results = pool.download_results();
+        assert!(matches!(results[0].1, Err(DownloadError::HttpStatus(404))));
+        assert!(results[1].1.is_ok());
+        assert!(results[2].1.is_ok());
+        server.join().expect("server should finish");
+    }
+
+    #[test]
+    fn parallel_downloads_respect_worker_limit_and_keep_queue_order() {
+        let peak = Arc::new(AtomicUsize::new(0));
+        let server_peak = Arc::clone(&peak);
+        let active = AtomicUsize::new(0);
+        let (base_url, server) = test_server_with(3, move |_| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            server_peak.fetch_max(current, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(100));
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+        let settings = DownloadSettings::default().with_parallelism(2);
+        let pool = DownloadPool::with_settings(settings);
+        let first = pool.add_memory_task(format!("{base_url}/first"), |_| true);
+        let second = pool.add_memory_task(format!("{base_url}/second"), |_| true);
+        let third = pool.add_memory_task(format!("{base_url}/third"), |_| true);
+
+        let results = pool.download().expect("parallel downloads should succeed");
+        server.join().expect("server should finish");
+
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            results.iter().map(|result| result.id).collect::<Vec<_>>(),
+            vec![first, second, third]
+        );
+        assert_eq!(results[0].as_bytes(), Some(b"first".as_slice()));
+        assert_eq!(results[1].as_bytes(), Some(b"second".as_slice()));
+        assert_eq!(results[2].as_bytes(), Some(b"third".as_slice()));
+    }
+
+    #[test]
+    fn zero_parallelism_is_normalized_to_one() {
+        let (base_url, server) = test_server(1);
+        let settings = DownloadSettings::default().with_parallelism(0);
+        let pool = DownloadPool::with_settings(settings);
+
+        assert_eq!(pool.inner.settings.parallelism, 1);
+        pool.add_memory_task(format!("{base_url}/first"), |_| true);
+        let results = pool.download().expect("zero parallelism should still work");
+        server.join().expect("server should finish");
+        assert_eq!(results.len(), 1);
     }
 }

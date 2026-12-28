@@ -21,6 +21,10 @@ pub enum DownloadError {
     #[error("download I/O failed: {0}")]
     Io(#[from] io::Error),
 
+    /// A task or its validator panicked during the download.
+    #[error("download task panicked")]
+    WorkerPanic,
+
     /// The task's custom validator rejected the downloaded content.
     #[error("download validation failed: {0}")]
     Validation(String),
