@@ -14,6 +14,7 @@
 mod jar;
 mod profile;
 
+use super::paths::{ensure_directory, is_real_directory};
 use crate::error::ZephyrError;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -88,11 +89,7 @@ impl Cache {
     }
 
     fn save(&self, dir: &Path) -> io::Result<()> {
-        if let Err(e) = fs::create_dir(dir)
-            && (e.kind() != io::ErrorKind::AlreadyExists || !is_cache_directory(dir)?)
-        {
-            return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display())));
-        }
+        ensure_directory(dir)?;
         // Publish complete JSON even when several workers detect the same version.
         let mut temp = NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut temp, self)?;
@@ -201,7 +198,7 @@ fn detect(directory: &Path) -> io::Result<Option<DetectedVersion>> {
     }
 
     let dir = directory.join(".zephyr");
-    if is_cache_directory(&dir)?
+    if is_real_directory(&dir)?
         && let Some(mut cache) = Cache::load(&dir, &sources)
     {
         if cache.version.path != directory {
@@ -221,18 +218,4 @@ fn detect(directory: &Path) -> io::Result<Option<DetectedVersion>> {
     };
     cache.save(&dir)?;
     Ok(Some(cache.version))
-}
-
-// A pre-existing link or Windows junction must not redirect our writes.
-fn is_cache_directory(path: &Path) -> io::Result<bool> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-    #[cfg(not(windows))]
-    let linked = meta.is_symlink();
-    Ok(meta.is_dir() && !linked)
 }

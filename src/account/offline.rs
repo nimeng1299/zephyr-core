@@ -219,10 +219,12 @@ mod tests {
 
         assert_eq!(account.username, "玩家");
         assert_eq!(account.uuid.len(), 36);
-        assert!(account
-            .uuid
-            .chars()
-            .all(|character| { character.is_ascii_hexdigit() || character == '-' }));
+        assert!(
+            account
+                .uuid
+                .chars()
+                .all(|character| { character.is_ascii_hexdigit() || character == '-' })
+        );
     }
 
     #[test]

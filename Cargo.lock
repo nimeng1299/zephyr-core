@@ -973,6 +973,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "shlex",
  "steppe",
  "tempfile",
  "thiserror",

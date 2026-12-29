@@ -65,3 +65,23 @@ Rust 调用方可使用 [`install_vanilla(id, name, libraries, natives, assets, 
 启动前请检查 `failed_downloads`。它按目标路径记录每个跳过的文件及失败原因，示例程序会在最后打印这些信息。缺少依赖库或资源可能影响游戏运行。用相同参数重试时，安装器会复用大小和 SHA-1 校验通过的文件。
 
 版本清单、版本 JSON、客户端 JAR、日志配置和资源索引下载失败时，安装仍会返回 `Err`。
+
+## 启动本地 Minecraft Java 版
+
+[启动示例](examples/launch_minecraft.rs) 使用 `Account::test_user()` 返回的离线账户 Alex。第一个参数可以是 Java 可执行文件、JDK 目录或 `PATH` 中的 `java`，第二个参数是版本目录。
+
+```sh
+cargo run --example launch_minecraft -- java target/versions/生存服
+```
+
+示例默认从版本目录下的 `natives` 读取原生库，从 `versions` 的同级目录读取 `libraries` 和 `assets`。如果安装时自定义了目录，请依次传入这三个路径。
+
+```sh
+cargo run --example launch_minecraft -- "/path/to/jdk" .minecraft/versions/生存服 .minecraft/libraries .minecraft/versions/生存服/natives .minecraft/assets
+```
+
+启动器从版本目录读取同名 JSON，按当前系统选择依赖库和启动参数。配置包含 `inheritsFrom` 时，父版本应位于同级目录。只有 JAR 的版本可以被检测，但缺少启动所需的 JSON。请只运行来源可信的版本。启动器不会自动下载缺失文件。
+
+Rust 调用方可以将 `detect_version` 返回的 `DetectedVersion` 传给 [`launch_minecraft(java, &version, &account, libraries, natives, assets)`](src/minecraft/launch.rs)。函数以版本目录为工作目录，在创建进程后立即返回 `MinecraftProcess`。可用 `child.wait()` 等待退出，用 `log_path` 查看本次日志。
+
+每次运行的标准输出和标准错误都会写入 `<版本目录>/.zephyr/logs/<Unix 毫秒时间戳>.log`，例如 `1798523241138.log`。示例会打印进程 ID 和日志路径，并等待游戏退出。离线账户无法使用 Realms 等需要在线验证的服务。

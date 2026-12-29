@@ -9,25 +9,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempPath};
 
-pub(super) fn check_name(name: &str) -> InstallResult<()> {
-    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.ends_with(['.', ' ']) {
-        return Err(invalid(format!("invalid Minecraft file name: {name:?}")));
-    }
-    Ok(())
-}
-
-/// Only accept relative slash-separated metadata paths, including on Windows.
-pub(super) fn child(root: &Path, relative: &str) -> InstallResult<PathBuf> {
-    let mut path = root.to_owned();
-    for part in relative.split('/') {
-        check_name(part)?;
-        path.push(part);
-        if path.is_symlink() {
-            return Err(invalid(format!("unexpected symlink: {}", path.display())));
-        }
-    }
-    Ok(path)
-}
+pub(super) use crate::minecraft::paths::{check_name, child};
 
 pub(super) fn check_hash(hash: &str) -> InstallResult<()> {
     if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {

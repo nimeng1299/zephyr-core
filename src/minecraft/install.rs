@@ -35,6 +35,7 @@ mod natives;
 #[cfg(test)]
 mod tests;
 
+use super::invalid;
 use super::version::{MANIFEST_URL, MinecraftVersion, MinecraftVersions};
 use crate::api::download::{DownloadPool, DownloadSettings};
 use crate::error::ZephyrError;
@@ -102,10 +103,6 @@ struct Paths<'a> {
 }
 
 type InstallResult<T> = Result<T, ZephyrError>;
-
-fn invalid(message: impl Into<String>) -> ZephyrError {
-    ZephyrError::MinecraftError(message.into())
-}
 
 #[derive(Deserialize)]
 struct Download {

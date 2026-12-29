@@ -184,7 +184,7 @@ pub fn get_java_version(path: impl AsRef<Path>) -> Result<JavaVersion, ZephyrErr
     })
 }
 
-fn java_executable_path(path: &Path) -> PathBuf {
+pub(crate) fn java_executable_path(path: &Path) -> PathBuf {
     if path.is_file() {
         return path.to_path_buf();
     }
