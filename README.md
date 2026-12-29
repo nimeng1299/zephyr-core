@@ -29,6 +29,24 @@ cargo run --example detect_version -- target/versions/生存服
 
 无法确认的版本号或版本类别在 Rust 中为 `None`，在 JSON 中为 `null`。检测全程离线，不检查依赖库和资源是否完整。
 
+## 获取所有 Forge 版本
+
+[查询示例](examples/list_forge_versions.rs) 从 [Forge 官方 Maven 清单](https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json) 获取全部构建，每行输出一个完整的 Maven 版本号。传入 Minecraft 版本号可精确筛选。
+
+```sh
+cargo run --example list_forge_versions
+cargo run --example list_forge_versions -- 1.20.1
+```
+
+Rust 调用方可以通过 [`zephyr_core::minecraft::version::get_forge_versions()`](src/minecraft/version/forge.rs) 同步获取清单，遍历返回值的 `versions` 字段。若已有清单 JSON，可用 `ForgeVersions::from_json` 离线解析。
+
+| 字段 | 含义 | 示例 |
+| --- | --- | --- |
+| `minecraft_version` | 对应的 Minecraft 版本 | `1.7.10` |
+| `forge_version` | Forge 版本号 | `10.13.4.1614` |
+| `branch` | 分支名，无分支时为 `None` | `Some("1.7.10")` |
+| `maven_version` | 完整的 Maven 版本号，保留分支后缀 | `1.7.10-10.13.4.1614-1.7.10` |
+
 ## 安装原版 Minecraft Java 版
 
 在项目根目录执行以下命令，安装 Mojang 最新稳定版。首次安装需要下载客户端、依赖库和游戏资源。

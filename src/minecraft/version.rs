@@ -1,9 +1,33 @@
+mod forge;
+
+pub use forge::{ForgeVersion, ForgeVersions, get_forge_versions};
+
+use super::invalid;
 use crate::error::ZephyrError;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
 pub(super) const MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+fn fetch_manifest(url: &str, name: &str) -> Result<String, ZephyrError> {
+    let mut response = ureq::get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .call()
+        .map_err(|error| {
+            invalid(format!(
+                "failed to fetch {name} version manifest from {url}: {error}"
+            ))
+        })?;
+
+    response.body_mut().read_to_string().map_err(|error| {
+        invalid(format!(
+            "failed to read {name} version manifest from {url}: {error}"
+        ))
+    })
+}
 
 pub fn get_minecraft_versions() -> Result<MinecraftVersions, ZephyrError> {
     MinecraftVersions::get_minecraft_versions()
@@ -23,24 +47,7 @@ impl MinecraftVersions {
     }
 
     pub(super) fn fetch(url: &str) -> Result<Self, ZephyrError> {
-        let mut response = ureq::get(url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .call()
-            .map_err(|error| {
-                ZephyrError::MinecraftError(format!(
-                    "failed to fetch Minecraft version manifest from {url}: {error}"
-                ))
-            })?;
-
-        let body = response.body_mut().read_to_string().map_err(|error| {
-            ZephyrError::MinecraftError(format!(
-                "failed to read Minecraft version manifest from {url}: {error}"
-            ))
-        })?;
-
-        Self::from_json(&body)
+        Self::from_json(&fetch_manifest(url, "Minecraft")?)
     }
 
     /// Parse a version manifest JSON document returned by Mojang.
