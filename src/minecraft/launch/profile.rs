@@ -74,27 +74,10 @@ impl Library {
                 // Legacy classifier-only JARs were extracted into natives during installation.
                 None => return Ok(None),
             },
-            None => maven_path(self.name.as_deref().unwrap_or_default())?,
+            None => paths::maven_path(self.name.as_deref().unwrap_or_default())?,
         };
         paths::child(libraries, &relative).map(Some)
     }
-}
-
-// Loader profiles can specify just group:artifact:version[:classifier][@extension].
-fn maven_path(coordinate: &str) -> Result<String, ZephyrError> {
-    let (name, ext) = coordinate.split_once('@').unwrap_or((coordinate, "jar"));
-    let parts: Vec<_> = name.split(':').collect();
-    let [group, artifact, version, rest @ ..] = parts.as_slice() else {
-        return Err(invalid(format!("invalid library coordinate: {coordinate}")));
-    };
-    if rest.len() > 1 || parts.iter().any(|s| s.is_empty()) || ext.is_empty() {
-        return Err(invalid(format!("invalid library coordinate: {coordinate}")));
-    }
-    let group = group.replace('.', "/");
-    let suffix = rest.first().map(|s| format!("-{s}")).unwrap_or_default();
-    Ok(format!(
-        "{group}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}"
-    ))
 }
 
 /// Read parents only from sibling version directories. The installation name can differ from id.

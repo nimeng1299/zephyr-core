@@ -1,7 +1,8 @@
-//! 安装 Mojang 官方的原版 Minecraft Java 版客户端。
+//! 安装 Minecraft Java 版原版客户端，或使用 [`install_forge`] 同时安装 Forge。
 //!
 //! 用官方版本号 `id` 选择下载内容，用安装名 `name` 创建 `<versions>/<name>/`。
-//! 目录中的 `<name>.json` 保留官方原文，客户端保存为 `<name>.jar`。
+//! 原版目录中的 `<name>.json` 保留官方原文，客户端保存为 `<name>.jar`。
+//! Forge 配置继承同级的原版目录，两个目录都需要保留。
 //! 不同安装可以共用 libraries 和 assets，建议为每个安装单独指定 natives 目录。
 //!
 //! ```no_run
@@ -29,8 +30,13 @@
 
 mod assets;
 mod files;
+mod forge;
 mod libraries;
 mod natives;
+
+pub use forge::{
+    ForgeInstallResult, forge_installer_url, install_forge, install_forge_with_progress,
+};
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +53,7 @@ use std::time::Duration;
 use steppe::{NoProgress, Progress, VariableNameStep};
 
 const ASSET_BASE: &str = "https://resources.download.minecraft.net";
+const VANILLA_STEPS: u64 = 7;
 
 /// 安装结果。启动前可检查 [`Self::failed_downloads`]，确认依赖库和资源是否齐全。
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -187,8 +194,34 @@ fn install(
     asset_base: &str,
 ) -> InstallResult<InstalledVersion> {
     let report = |current, stage: &str| {
-        progress.update(VariableNameStep::<InstalledVersion>::new(stage, current, 7));
+        progress.update(VariableNameStep::<InstalledVersion>::new(
+            stage,
+            current,
+            VANILLA_STEPS,
+        ));
     };
+    let result = install_base(id, name, paths, report, manifest_url, asset_base)?;
+    report(VANILLA_STEPS, &result.completion_message());
+    Ok(result)
+}
+
+impl InstalledVersion {
+    fn completion_message(&self) -> String {
+        match self.failed_downloads.len() {
+            0 => "installed".into(),
+            count => format!("{count} downloads failed"),
+        }
+    }
+}
+
+fn install_base(
+    id: &str,
+    name: &str,
+    paths: &Paths<'_>,
+    report: impl Fn(u64, &str),
+    manifest_url: &str,
+    asset_base: &str,
+) -> InstallResult<InstalledVersion> {
     report(0, "version manifest");
     files::check_name(id)?;
     files::check_name(name)?;
@@ -270,11 +303,6 @@ fn install(
     if let Some(bytes) = new_json {
         files::write(&version_json, bytes.as_slice())
             .map_err(|e| invalid(format!("{}: {e}", version_json.display())))?;
-    }
-    if failed_downloads.is_empty() {
-        report(7, "installed");
-    } else {
-        report(7, &format!("{} downloads failed", failed_downloads.len()));
     }
     Ok(InstalledVersion {
         version_json,

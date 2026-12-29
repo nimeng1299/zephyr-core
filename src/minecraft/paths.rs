@@ -45,3 +45,20 @@ pub(super) fn is_real_directory(path: &Path) -> io::Result<bool> {
     let linked = meta.is_symlink();
     Ok(meta.is_dir() && !linked)
 }
+
+// Loader profiles can specify just group:artifact:version[:classifier][@extension].
+pub(super) fn maven_path(coordinate: &str) -> Result<String, ZephyrError> {
+    let (name, ext) = coordinate.split_once('@').unwrap_or((coordinate, "jar"));
+    let parts: Vec<_> = name.split(':').collect();
+    let [group, artifact, version, rest @ ..] = parts.as_slice() else {
+        return Err(invalid(format!("invalid library coordinate: {coordinate}")));
+    };
+    if rest.len() > 1 || parts.iter().any(|s| s.is_empty()) || ext.is_empty() {
+        return Err(invalid(format!("invalid library coordinate: {coordinate}")));
+    }
+    let group = group.replace('.', "/");
+    let suffix = rest.first().map(|s| format!("-{s}")).unwrap_or_default();
+    Ok(format!(
+        "{group}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}"
+    ))
+}

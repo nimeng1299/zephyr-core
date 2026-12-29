@@ -31,8 +31,8 @@ pub(super) fn sha1(bytes: &[u8]) -> String {
     hex(digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes))
 }
 
-fn matches_file(path: &Path, download: &Download) -> io::Result<bool> {
-    let mut file = match File::open(path) {
+pub(super) fn matches_file(path: &Path, download: &Download) -> io::Result<bool> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -40,6 +40,18 @@ fn matches_file(path: &Path, download: &Download) -> io::Result<bool> {
     if file.metadata()?.len() != download.size {
         return Ok(false);
     }
+    Ok(file_hash(file)?.eq_ignore_ascii_case(&download.sha1))
+}
+
+/// Avoid replacing identical shared JARs that may be open in a running game.
+pub(super) fn same_contents(source: &Path, target: &Path) -> io::Result<bool> {
+    let source = File::open(source)?;
+    let target = File::open(target)?;
+    Ok(source.metadata()?.len() == target.metadata()?.len()
+        && file_hash(source)? == file_hash(target)?)
+}
+
+pub(super) fn file_hash(mut file: File) -> io::Result<String> {
     let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
     let mut buf = [0; 64 * 1024];
     loop {
@@ -49,7 +61,7 @@ fn matches_file(path: &Path, download: &Download) -> io::Result<bool> {
         }
         digest.update(&buf[..n]);
     }
-    Ok(hex(digest.finish()).eq_ignore_ascii_case(&download.sha1))
+    Ok(hex(digest.finish()))
 }
 
 fn temporary(path: &Path) -> io::Result<NamedTempFile> {

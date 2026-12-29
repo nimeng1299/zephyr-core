@@ -84,6 +84,29 @@ Rust 调用方可使用 [`install_vanilla(id, name, libraries, natives, assets, 
 
 版本清单、版本 JSON、客户端 JAR、日志配置和资源索引下载失败时，安装仍会返回 `Err`。
 
+## 同时安装 Minecraft 和 Forge
+
+[安装示例](examples/install_forge.rs) 会下载原版客户端和资源，再用本机 Java 运行官方 Forge 客户端安装器。需要联网，并使用与游戏和 Forge 匹配的 Java。下面的示例使用 Java 17 和 Minecraft 1.20.1，默认从 `PATH` 查找 `java`。
+
+```sh
+cargo run --example install_forge -- 1.20.1 47.2.0
+cargo run --example detect_version -- target/versions/1.20.1-forge-47.2.0
+cargo run --example launch_minecraft -- java target/versions/1.20.1-forge-47.2.0
+```
+
+前两个参数分别是 Minecraft 版本和 Forge 构建号。第二个参数也接受 `list_forge_versions` 输出的完整 Maven 版本号，含分支时请传完整值。第三、四个参数可指定安装名和 Java 路径。需要自定义目录时，继续按原版安装示例的顺序传入全部四个目录。
+
+```sh
+cargo run --example install_forge -- 1.20.1 1.20.1-47.2.0 生存服 "/path/to/jdk-17"
+cargo run --example install_forge -- 1.21.4 54.1.0 整合包 "/path/to/jdk-21" .minecraft/libraries .minecraft/versions/整合包/natives .minecraft/assets .minecraft/versions
+```
+
+以 `生存服` 为例，`versions/1.20.1/` 保存原版 JSON 和客户端 JAR，`versions/生存服/生存服.json` 保留 Forge 的配置 ID，通过 `inheritsFrom` 引用原版。两者必须使用不同的目录名，启动时传入 Forge 目录，保留同级的原版目录。默认原生库目录为 `versions/生存服/natives`。
+
+Rust 调用方可使用 [`install_forge(minecraft, forge, name, java, libraries, natives, assets, versions)`](src/minecraft/install/forge.rs)，或向 `install_forge_with_progress` 追加实现了 `steppe::Progress` 的对象。返回的 `ForgeInstallResult` 包含 `version_json`、`profile_id`、安装器缓存路径 `installer` 和原版安装结果 `vanilla`。启动前检查 `vanilla.failed_downloads`，需要补齐文件时可重复执行相同命令。
+
+仅支持提供 `install_profile.json`、独立版本配置和 `--installClient` 命令的 Forge 安装器。程序按官方 SHA-1 校验安装器，在临时目录中运行，不改动已有的 `launcher_profiles.json`。安装器执行失败、Forge 运行库校验失败或版本配置不匹配时返回错误，不发布新的 Forge 配置。原版和已校验的缓存可供重试。
+
 ## 启动本地 Minecraft Java 版
 
 [启动示例](examples/launch_minecraft.rs) 使用 `Account::test_user()` 返回的离线账户 Alex。第一个参数可以是 Java 可执行文件、JDK 目录或 `PATH` 中的 `java`，第二个参数是版本目录。
