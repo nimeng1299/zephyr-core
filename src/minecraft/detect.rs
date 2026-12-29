@@ -18,7 +18,7 @@ use crate::error::ZephyrError;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::NamedTempFile;
 
@@ -39,6 +39,9 @@ pub enum LoaderType {
 /// 本地版本信息。无法从文件确认的版本号为 `None`。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DetectedVersion {
+    /// 当前版本目录的绝对路径。旧缓存缺少此字段时会自动补齐。
+    #[serde(default)]
+    pub path: PathBuf,
     /// 启动器配置 ID，允许与目录名、游戏版本号不同。仅有 JAR 时使用客户端 ID。
     pub id: String,
     /// 基础游戏版本，如 `1.20.1` 或 `25w01a`。
@@ -71,7 +74,7 @@ struct Cache {
 }
 
 impl Cache {
-    fn load(dir: &Path, sources: &Sources) -> Option<DetectedVersion> {
+    fn load(dir: &Path, sources: &Sources) -> Option<Self> {
         let path = dir.join("version.json");
         let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() > 1024 * 1024 {
@@ -81,7 +84,7 @@ impl Cache {
         (cache.schema == CACHE_SCHEMA
             && &cache.sources == sources
             && !cache.version.id.trim().is_empty())
-        .then_some(cache.version)
+        .then_some(cache)
     }
 
     fn save(&self, dir: &Path) -> io::Result<()> {
@@ -152,7 +155,9 @@ impl Sources {
             }
             _ => None,
         };
-        let mut version = json.as_ref().and_then(profile::identify);
+        let mut version = json
+            .as_ref()
+            .and_then(|root| profile::identify(root, directory));
         if self.jar.is_some()
             && version
                 .as_ref()
@@ -163,6 +168,7 @@ impl Sources {
                 Some(info) => info.minecraft_version = Some(id),
                 None => {
                     version = Some(DetectedVersion {
+                        path: directory.to_owned(),
                         id: id.clone(),
                         minecraft_version: Some(id),
                         loader: LoaderType::Vanilla,
@@ -181,29 +187,31 @@ fn detect(directory: &Path) -> io::Result<Option<DetectedVersion>> {
         return Ok(None);
     }
     // Resolve "." and ".." while retaining the requested name for an aliased directory.
-    let resolved;
     let directory = if directory.file_name().is_none() {
-        resolved = directory.canonicalize()?;
-        &resolved
+        directory.canonicalize()?
     } else {
-        directory
+        std::path::absolute(directory)?
     };
     let Some(name) = directory.file_name().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    let sources = Sources::find(directory, name)?;
+    let sources = Sources::find(&directory, name)?;
     if sources.json.is_none() && sources.jar.is_none() {
         return Ok(None);
     }
 
     let dir = directory.join(".zephyr");
     if is_cache_directory(&dir)?
-        && let Some(version) = Cache::load(&dir, &sources)
+        && let Some(mut cache) = Cache::load(&dir, &sources)
     {
-        return Ok(Some(version));
+        if cache.version.path != directory {
+            cache.version.path = directory;
+            cache.save(&dir)?;
+        }
+        return Ok(Some(cache.version));
     }
 
-    let Some(version) = sources.inspect(directory)? else {
+    let Some(version) = sources.inspect(&directory)? else {
         return Ok(None);
     };
     let cache = Cache {

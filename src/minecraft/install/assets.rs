@@ -1,10 +1,10 @@
 use super::{Download, InstallResult, files, invalid};
 use crate::api::download::DownloadPool;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 pub(super) struct AssetIndex {
@@ -29,7 +29,7 @@ pub(super) fn install(
     id: &str,
     base: &str,
     on_batch: impl FnMut(usize, usize),
-) -> InstallResult<()> {
+) -> InstallResult<BTreeMap<PathBuf, String>> {
     let file = File::open(index).map_err(|e| invalid(format!("{}: {e}", index.display())))?;
     let index: AssetIndex = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| invalid(format!("invalid asset index {id}: {e}")))?;
@@ -59,11 +59,15 @@ pub(super) fn install(
             },
         ));
     }
-    files::download(pool, downloads, on_batch)?;
+    let failures = files::download(pool, downloads, on_batch)?;
     for (source, target) in copies {
+        // A failed replacement can leave a stale object at the source path.
+        if failures.contains_key(&source) {
+            continue;
+        }
         File::open(source)
             .and_then(|file| files::write(&target, file))
             .map_err(|e| invalid(format!("{}: {e}", target.display())))?;
     }
-    Ok(())
+    Ok(failures)
 }

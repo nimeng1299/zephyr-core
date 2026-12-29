@@ -91,6 +91,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("版本信息 {}", version.version_json.display());
     println!("客户端   {}", version.client_jar.display());
     println!("资源索引 {}", version.asset_index.display());
+    if !version.failed_downloads.is_empty() {
+        eprintln!(
+            "已跳过 {} 个下载失败的文件，可重新运行同一命令补齐。",
+            version.failed_downloads.len()
+        );
+        for (path, reason) in &version.failed_downloads {
+            eprintln!("  {}  {reason}", path.display());
+        }
+    }
     Ok(())
 }
 

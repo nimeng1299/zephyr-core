@@ -20,6 +20,7 @@ cargo run --example detect_version -- target/versions/生存服
 
 | 结果字段 | 含义 |
 | --- | --- |
+| `path` | 版本目录的绝对路径（Rust 类型为 `PathBuf`）。移动目录后再次检测会自动更新缓存中的路径 |
 | `id` | 启动器配置 ID，仅有 JAR 时取客户端 ID |
 | `minecraft_version` | 游戏版本，如 `1.20.1` 或 `25w01a` |
 | `loader` | 原版 `vanilla`、`forge`、`neoforge`、`fabric`、`quilt`、`liteloader`、独立的 `optifine` 或 `unknown` |
@@ -59,4 +60,8 @@ cargo run --example install_vanilla -- 1.21.4 生存服 .minecraft/libraries .mi
 
 Rust 调用方可使用 [`install_vanilla(id, name, libraries, natives, assets, versions)`](src/minecraft/install.rs)，
 或参考[进度示例](examples/install_vanilla.rs)，向 `install_vanilla_with_progress` 额外传入实现了 `steppe::Progress` 的对象。
-两个函数均会阻塞到安装成功或出错。失败后可用相同参数重试，安装器会重新获取版本清单，并复用大小和 SHA-1 校验通过的下载文件。
+两个函数都会等待安装流程结束。依赖库（含原生库 JAR）或资源文件下载、校验失败时，安装器会跳过该文件及其解压或复制步骤，继续处理其余文件，最后写入版本 JSON 并返回 `Ok(InstalledVersion)`。
+
+启动前请检查 `failed_downloads`。它按目标路径记录每个跳过的文件及失败原因，示例程序会在最后打印这些信息。缺少依赖库或资源可能影响游戏运行。用相同参数重试时，安装器会复用大小和 SHA-1 校验通过的文件。
+
+版本清单、版本 JSON、客户端 JAR、日志配置和资源索引下载失败时，安装仍会返回 `Err`。

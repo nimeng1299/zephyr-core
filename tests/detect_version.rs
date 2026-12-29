@@ -114,6 +114,36 @@ fn reads_merged_profile_with_bom_and_keeps_missing_versions_unknown() {
 }
 
 #[test]
+fn restores_missing_paths_and_updates_moved_directories_on_cache_hits() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("Pack");
+    fs::create_dir(&dir).unwrap();
+    jar(&dir.join("Pack.jar"), true);
+    let version = detect_version(&dir).unwrap().unwrap();
+    assert_eq!(version.path, dir);
+    assert!(version.path.is_absolute());
+
+    let path = dir.join(".zephyr/version.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cache["version"].as_object_mut().unwrap().remove("path");
+    cache["version"]["id"] = json!("cached");
+    fs::write(&path, cache.to_string()).unwrap();
+    assert_eq!(detect_version(&dir).unwrap().unwrap().path, dir);
+
+    let moved = root.path().join("new/Pack");
+    fs::create_dir(moved.parent().unwrap()).unwrap();
+    fs::rename(&dir, &moved).unwrap();
+    let version = detect_version(&moved).unwrap().unwrap();
+    assert_eq!(version.id, "cached");
+    assert_eq!(version.path, moved);
+    let bytes = fs::read(moved.join(".zephyr/version.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["version"],
+        json!(version)
+    );
+}
+
+#[test]
 fn caches_vanilla_and_refreshes_changed_or_broken_data() {
     let root = tempdir().unwrap();
     let dir = root.path().join("25w01a");
@@ -124,6 +154,7 @@ fn caches_vanilla_and_refreshes_changed_or_broken_data() {
         json!({"id":"25w01a", "type":"snapshot", "mainClass":"net.minecraft.client.main.Main"});
     fs::write(&profile, vanilla.to_string()).unwrap();
     let version = detect_version(&dir).unwrap().unwrap();
+    assert_eq!(version.path, dir);
     assert_eq!(version.minecraft_version.as_deref(), Some("25w01a"));
     assert_eq!(version.version_type.as_deref(), Some("snapshot"));
     assert_eq!(version.loader, LoaderType::Vanilla);

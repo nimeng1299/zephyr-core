@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 pub(super) fn check_name(name: &str) -> InstallResult<()> {
     if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.ends_with(['.', ' ']) {
@@ -86,13 +86,34 @@ pub(super) fn write(path: &Path, mut input: impl Read) -> io::Result<()> {
     Ok(())
 }
 
+fn prepare(path: &Path, file: &Download) -> io::Result<Option<TempPath>> {
+    if matches_file(path, file)? {
+        return Ok(None);
+    }
+    // The pool opens and truncates its destination. Give it only a temporary path.
+    Ok(Some(temporary(path)?.into_temp_path()))
+}
+
+/// The client and asset index must be available before installation can continue.
+pub(super) fn download_required(
+    pool: &DownloadPool,
+    files: impl IntoIterator<Item = (PathBuf, Download)>,
+) -> InstallResult<()> {
+    let failures = download(pool, files, |_, _| {})?;
+    if let Some((path, error)) = failures.into_iter().next() {
+        return Err(invalid(format!("download {}: {error}", path.display())));
+    }
+    Ok(())
+}
+
+/// Invalid metadata aborts the batch. Individual file failures are returned by path.
 /// Keep the number of pending temporary files bounded even for large asset indexes.
 /// The private pool returns results in the same order as the scheduled paths.
 pub(super) fn download(
     pool: &DownloadPool,
     files: impl IntoIterator<Item = (PathBuf, Download)>,
     mut on_batch: impl FnMut(usize, usize),
-) -> InstallResult<()> {
+) -> InstallResult<BTreeMap<PathBuf, String>> {
     let mut unique = BTreeMap::<_, Download>::new();
     for (path, file) in files {
         check_hash(&file.sha1)?;
@@ -113,21 +134,21 @@ pub(super) fn download(
     }
     const BATCH: usize = 64;
     let total = unique.len();
+    let mut failures = BTreeMap::new();
     while !unique.is_empty() {
         let mut targets = Vec::new();
         for _ in 0..BATCH {
             let Some((path, file)) = unique.pop_first() else {
                 break;
             };
-            if matches_file(&path, &file)
-                .map_err(|e| invalid(format!("{}: {e}", path.display())))?
-            {
-                continue;
-            }
-            // The pool opens and truncates its destination. Give it only a temporary path.
-            let temp = temporary(&path)
-                .map_err(|e| invalid(format!("{}: {e}", path.display())))?
-                .into_temp_path();
+            let temp = match prepare(&path, &file) {
+                Ok(None) => continue,
+                Ok(Some(temp)) => temp,
+                Err(error) => {
+                    failures.insert(path, error.to_string());
+                    continue;
+                }
+            };
             targets.push(path.clone());
             pool.add_file_task(
                 file.url.clone(),
@@ -141,12 +162,14 @@ pub(super) fn download(
                 },
             );
         }
-        for (path, (_, result)) in targets.iter().zip(pool.download_results()) {
-            result.map_err(|e| invalid(format!("download {}: {e}", path.display())))?;
+        for (path, (_, result)) in targets.into_iter().zip(pool.download_results()) {
+            if let Err(error) = result {
+                failures.insert(path, error.to_string());
+            }
         }
         if total > BATCH {
             on_batch(total - unique.len(), total);
         }
     }
-    Ok(())
+    Ok(failures)
 }

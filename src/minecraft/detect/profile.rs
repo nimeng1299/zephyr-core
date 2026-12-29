@@ -1,6 +1,7 @@
 use super::{DetectedVersion, LoaderType};
 use regex::Regex;
 use serde_json::Value;
+use std::path::Path;
 use std::sync::LazyLock;
 
 fn text(value: &Value) -> Option<&str> {
@@ -24,7 +25,7 @@ fn game_id(id: &str) -> Option<&str> {
     GAME_ID.is_match(id).then_some(id)
 }
 
-pub(super) fn identify(root: &Value) -> Option<DetectedVersion> {
+pub(super) fn identify(root: &Value, directory: &Path) -> Option<DetectedVersion> {
     let id = text(&root["id"])?;
     let parent = text(&root["inheritsFrom"]);
     let main = text(&root["mainClass"]).unwrap_or_default();
@@ -92,6 +93,7 @@ pub(super) fn identify(root: &Value) -> Option<DetectedVersion> {
         .or_else(|| game_id(id));
 
     Some(DetectedVersion {
+        path: directory.to_owned(),
         id: id.to_owned(),
         minecraft_version: minecraft_version.map(str::to_owned),
         loader,

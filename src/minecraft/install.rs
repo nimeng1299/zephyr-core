@@ -20,6 +20,9 @@
 //!     "1.21.4", "生存服", "libraries", "versions/生存服/natives", "assets", "versions", Console,
 //! )?;
 //! println!("已安装到 {}", version.client_jar.display());
+//! for (path, reason) in &version.failed_downloads {
+//!     eprintln!("跳过 {}，原因是 {reason}", path.display());
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -36,6 +39,7 @@ use super::version::{MANIFEST_URL, MinecraftVersion, MinecraftVersions};
 use crate::api::download::{DownloadPool, DownloadSettings};
 use crate::error::ZephyrError;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,16 +47,21 @@ use steppe::{NoProgress, Progress, VariableNameStep};
 
 const ASSET_BASE: &str = "https://resources.download.minecraft.net";
 
-/// 成功安装后可供启动器读取的文件。
+/// 安装结果。启动前可检查 [`Self::failed_downloads`]，确认依赖库和资源是否齐全。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct InstalledVersion {
     pub version_json: PathBuf,
     pub client_jar: PathBuf,
     pub asset_index: PathBuf,
+    /// 下载或校验失败的依赖库和资源文件，键为目标路径，值为失败原因。
+    pub failed_downloads: BTreeMap<PathBuf, String>,
 }
 
 /// 将官方版本 `id` 同步安装到 `<versions>/<name>/`，校验并复用已有文件。
 /// `name` 必须是单个目录名，也可以直接使用版本号。
+///
+/// 个别依赖库或资源文件下载失败时仍会写入版本 JSON，并在
+/// [`InstalledVersion::failed_downloads`] 中列出失败项。使用相同参数重试可补齐文件。
 pub fn install_vanilla(
     id: &str,
     name: &str,
@@ -65,7 +74,8 @@ pub fn install_vanilla(
 }
 
 /// 同 [`install_vanilla`]，通过 [`Progress`] 报告当前阶段及已完成的阶段数。
-/// 大批量下载期间，阶段名称还包含已处理的文件数。只有全部安装成功才会达到 100%。
+/// 大批量下载期间，阶段名称还包含已处理的文件数。进度达到 100% 表示所有阶段已结束，
+/// 如有跳过的下载，最后一个阶段会报告失败数量。
 pub fn install_vanilla_with_progress(
     id: &str,
     name: &str,
@@ -229,28 +239,27 @@ fn install(
     }
 
     report(2, "client");
-    files::download(&pool, client, |_, _| {})?;
+    files::download_required(&pool, client)?;
 
     report(3, "libraries");
-    files::download(&pool, libs, |done, total| {
+    let mut failed_downloads = files::download(&pool, libs, |done, total| {
         report(3, &format!("libraries {done}/{total}"))
     })?;
 
     report(4, "natives");
     for (archive, exclude) in archives {
+        if failed_downloads.contains_key(&archive) {
+            continue;
+        }
         natives::extract(&archive, paths.natives, &exclude)
             .map_err(|e| invalid(format!("extract {}: {e}", archive.display())))?;
     }
 
     report(5, "asset index");
-    files::download(
-        &pool,
-        [(asset_index.clone(), version.asset_index.download)],
-        |_, _| {},
-    )?;
+    files::download_required(&pool, [(asset_index.clone(), version.asset_index.download)])?;
 
     report(6, "assets");
-    assets::install(
+    failed_downloads.extend(assets::install(
         &pool,
         paths.assets,
         &game,
@@ -258,17 +267,22 @@ fn install(
         &version.asset_index.id,
         asset_base,
         |done, total| report(6, &format!("assets {done}/{total}")),
-    )?;
+    )?);
 
-    // Publish the unmodified JSON only once all of the files it describes exist.
+    // Publish the official metadata even when individual downloads need a retry.
     if let Some(bytes) = new_json {
         files::write(&version_json, bytes.as_slice())
             .map_err(|e| invalid(format!("{}: {e}", version_json.display())))?;
     }
-    report(7, "installed");
+    if failed_downloads.is_empty() {
+        report(7, "installed");
+    } else {
+        report(7, &format!("{} downloads failed", failed_downloads.len()));
+    }
     Ok(InstalledVersion {
         version_json,
         client_jar,
         asset_index,
+        failed_downloads,
     })
 }

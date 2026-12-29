@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     match (args.next(), args.next()) {
         (None, None) => scan_versions(&Path::new("target").join("versions")),
-        (Some(directory), None) => print_version(Path::new(&directory), false),
+        (Some(directory), None) => print_version(Path::new(&directory)),
         _ => Err("用法 cargo run --example detect_version -- [版本目录]".into()),
     }
 }
@@ -34,7 +34,7 @@ fn scan_versions(root: &Path) -> Result<(), Box<dyn Error>> {
     directories.sort_unstable();
     let mut failed = 0;
     for directory in directories {
-        if let Err(error) = print_version(&directory, true) {
+        if let Err(error) = print_version(&directory) {
             eprintln!("{error}");
             failed += 1;
         }
@@ -45,14 +45,9 @@ fn scan_versions(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn print_version(directory: &Path, show_path: bool) -> Result<(), Box<dyn Error>> {
+fn print_version(directory: &Path) -> Result<(), Box<dyn Error>> {
     match detect_version(directory)? {
-        Some(version) => {
-            if show_path {
-                println!("[{}]", directory.display());
-            }
-            println!("{}", serde_json::to_string_pretty(&version)?);
-        }
+        Some(version) => println!("{}", serde_json::to_string_pretty(&version)?),
         None => println!("未识别到 Minecraft Java 版，目录为 {}", directory.display()),
     }
     Ok(())

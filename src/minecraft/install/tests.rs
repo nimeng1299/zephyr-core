@@ -34,16 +34,21 @@ fn native_jar() -> Vec<u8> {
 }
 
 #[test]
-fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
+fn rejects_bad_client_then_reports_and_retries_library_and_asset_failures() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
     let asset_hash = hash(b"asset");
     let object = format!("{}/{asset_hash}", &asset_hash[..2]);
+    let other_hash = hash(b"other");
+    let other_object = format!("{}/{other_hash}", &other_hash[..2]);
     let asset = json!({"hash": asset_hash, "size": 5});
     let index = json!({
         "virtual": true, "map_to_resources": true,
-        "objects": {"a/test.txt": asset, "b.txt": asset}
+        "objects": {
+            "a/test.txt": asset, "b.txt": asset,
+            "other.txt": {"hash": other_hash, "size": 5}
+        }
     })
     .to_string()
     .into_bytes();
@@ -85,7 +90,9 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
         ("/logging".into(), b"config".to_vec()),
         ("/native".into(), natives),
         (format!("/objects/{object}"), b"asset".to_vec()),
+        (format!("/objects/{other_object}"), b"other".to_vec()),
     ]);
+    let asset_url = format!("/objects/{object}");
     let server = std::thread::spawn(move || {
         let mut hits = HashMap::new();
         for incoming in listener.incoming() {
@@ -102,15 +109,16 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
             }
             let count = hits.entry(path.to_owned()).or_insert(0);
             *count += 1;
-            // The first client has the correct length but a different SHA-1.
-            let body: &[u8] = if path == "/client" && *count == 1 {
-                b"broken"
-            } else {
-                &files[path]
+            let (status, body): (_, &[u8]) = match (path, *count) {
+                ("/client", 1) => ("200 OK", b"broken"),
+                ("/library", 1) => ("404 Not Found", b""),
+                ("/native", 1) => ("200 OK", b"broken"),
+                (_, 1) if path == asset_url => ("200 OK", b"wrong"),
+                _ => ("200 OK", &files[path]),
             };
             write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .unwrap();
@@ -147,6 +155,13 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     let install_total = failure_steps[0].1;
     assert!(!failure_steps.contains(&(install_total, install_total)));
 
+    // Failed replacements must not feed stale files to extraction or legacy copies.
+    let native = paths.libraries.join("example/native.jar");
+    let cached_object = paths.assets.join("objects").join(&object);
+    for path in [&native, &cached_object] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"stale").unwrap();
+    }
     let progress = Recorder::default();
     let result = run(progress.clone()).unwrap();
     let steps = progress.0.lock().unwrap();
@@ -165,6 +180,21 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     assert_eq!(fs::read(result.version_json).unwrap(), version);
     assert_eq!(fs::read(result.client_jar).unwrap(), b"client");
     assert_eq!(fs::read(result.asset_index).unwrap(), index);
+    let failures = result.failed_downloads;
+    assert_eq!(failures.len(), 3);
+    assert!(failures[&paths.libraries.join("example/lib.jar")].contains("404"));
+    assert!(failures[&native].contains("SHA-1 mismatch"));
+    assert!(failures[&cached_object].contains("SHA-1 mismatch"));
+    assert!(!paths.libraries.join("example/lib.jar").exists());
+    assert!(!paths.natives.join("example.dll").exists());
+    for folder in [paths.assets.join("virtual/legacy"), game.join("resources")] {
+        assert!(!folder.join("a/test.txt").exists());
+        assert!(!folder.join("b.txt").exists());
+        assert_eq!(fs::read(folder.join("other.txt")).unwrap(), b"other");
+    }
+
+    let retry = run(Recorder::default()).unwrap();
+    assert!(retry.failed_downloads.is_empty());
     assert_eq!(
         fs::read(paths.libraries.join("example/lib.jar")).unwrap(),
         b"library"
@@ -206,10 +236,11 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     let hits = server.join().unwrap();
     assert_eq!(hits["/version"], 2);
     assert_eq!(hits["/client"], 2);
-    assert_eq!(hits["/library"], 1);
-    assert_eq!(hits["/native"], 1);
+    assert_eq!(hits["/library"], 2);
+    assert_eq!(hits["/native"], 2);
     assert_eq!(hits["/index"], 1);
-    assert_eq!(hits[&format!("/objects/{object}")], 2);
+    assert_eq!(hits[&format!("/objects/{object}")], 3);
+    assert_eq!(hits[&format!("/objects/{other_object}")], 1);
 }
 
 #[test]
@@ -242,9 +273,20 @@ fn batches_count_unique_files_and_reject_conflicting_destinations() {
             },
         )
     };
-    let files = (0..130).chain([0, 1]).map(cached);
+    let mut files: Vec<_> = (0..130).chain([0, 1]).map(cached).collect();
+    // Missing files with empty URLs fail in separate batches, even with a duplicate.
+    fs::remove_file(&files[0].0).unwrap();
+    fs::remove_file(&files[99].0).unwrap();
+    let blocked = root.path().join("1/blocked");
+    files[2].0 = blocked.clone();
     let mut batches = Vec::new();
-    files::download(&pool, files, |done, total| batches.push((done, total))).unwrap();
+    let failures =
+        files::download(&pool, files, |done, total| batches.push((done, total))).unwrap();
+    assert_eq!(failures.len(), 3);
+    assert!(failures.contains_key(&blocked));
+    for name in ["0", "99"] {
+        assert!(failures[&root.path().join(name)].contains("URL"));
+    }
     assert!(batches.len() >= 2);
     assert!(batches.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert_eq!(batches.last(), Some(&(130, 130)));
@@ -309,13 +351,12 @@ fn official_metadata_and_natives() -> InstallResult<()> {
             .unwrap();
         let jar = files::child(root.path(), &native.path)?;
         let index = root.path().join(format!("{}.json", version.asset_index.id));
-        files::download(
+        files::download_required(
             &pool,
             [
                 (jar.clone(), native.download),
                 (index.clone(), version.asset_index.download),
             ],
-            |_, _| {},
         )?;
         let natives_dir = root.path().join(id);
         natives::extract(&jar, &natives_dir, &native.extract.unwrap()).unwrap();
