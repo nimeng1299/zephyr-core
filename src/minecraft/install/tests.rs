@@ -124,11 +124,14 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
         libraries: &root.path().join("libs"),
         natives: &root.path().join("native"),
         assets: &root.path().join("assets"),
-        game: &root.path().join("version"),
+        versions: &root.path().join("versions"),
     };
+    let name = "生存服 1.0";
+    let game = paths.versions.join(name);
     let run = |progress| {
         install(
             "test",
+            name,
             &paths,
             progress,
             &format!("{base}/manifest"),
@@ -138,8 +141,8 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     let failed = Recorder::default();
     let error = run(failed.clone()).unwrap_err();
     assert!(error.to_string().contains("SHA-1 mismatch"));
-    assert!(!paths.game.join("test.jar").exists());
-    assert!(!paths.game.join("test.json").exists());
+    assert!(!game.join("生存服 1.0.jar").exists());
+    assert!(!game.join("生存服 1.0.json").exists());
     let failure_steps = failed.0.lock().unwrap();
     let install_total = failure_steps[0].1;
     assert!(!failure_steps.contains(&(install_total, install_total)));
@@ -155,8 +158,9 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     assert_eq!(total, install_total);
     assert!(total > 1);
     assert_eq!(last, total);
-    assert_eq!(result.version_json, paths.game.join("test.json"));
-    assert_eq!(result.client_jar, paths.game.join("test.jar"));
+    assert_eq!(result.version_json, game.join("生存服 1.0.json"));
+    assert_eq!(result.client_jar, game.join("生存服 1.0.jar"));
+    assert!(!game.join("test.json").exists());
     assert_eq!(result.asset_index, paths.assets.join("indexes/legacy.json"));
     assert_eq!(fs::read(result.version_json).unwrap(), version);
     assert_eq!(fs::read(result.client_jar).unwrap(), b"client");
@@ -186,10 +190,7 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
         b"asset"
     );
     for name in ["a/test.txt", "b.txt"] {
-        for folder in [
-            paths.assets.join("virtual/legacy"),
-            paths.game.join("resources"),
-        ] {
+        for folder in [paths.assets.join("virtual/legacy"), game.join("resources")] {
             assert_eq!(fs::read(folder.join(name)).unwrap(), b"asset");
         }
     }
@@ -203,11 +204,26 @@ fn installs_vanilla_after_bad_client_and_reuses_verified_files() {
     );
     drop(TcpStream::connect(addr).unwrap());
     let hits = server.join().unwrap();
+    assert_eq!(hits["/version"], 2);
     assert_eq!(hits["/client"], 2);
     assert_eq!(hits["/library"], 1);
     assert_eq!(hits["/native"], 1);
     assert_eq!(hits["/index"], 1);
     assert_eq!(hits[&format!("/objects/{object}")], 2);
+}
+
+#[test]
+fn install_requires_a_single_directory_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for name in ["", ".", "..", "group/name", r"group\name", "../other"] {
+        let error = install_vanilla("1.21.4", name, dir, dir, dir, dir).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid Minecraft file name"),
+            "{name:?}"
+        );
+    }
+    assert!(dir.read_dir().unwrap().next().is_none());
 }
 
 #[test]

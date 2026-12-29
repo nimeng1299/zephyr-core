@@ -1,8 +1,8 @@
 //! 安装 Mojang 官方的原版 Minecraft Java 版客户端。
 //!
-//! 四个目录相互独立。版本 JSON 和客户端 JAR 直接放在 `game` 下，
-//! 不会再自动追加 `versions/<版本号>`。不同版本可以共用 libraries 和 assets，
-//! 建议为每个版本单独指定 natives 目录。
+//! 用官方版本号 `id` 选择下载内容，用安装名 `name` 创建 `<versions>/<name>/`。
+//! 目录中的 `<name>.json` 保留官方原文，客户端保存为 `<name>.jar`。
+//! 不同安装可以共用 libraries 和 assets，建议为每个安装单独指定 natives 目录。
 //!
 //! ```no_run
 //! use steppe::{Progress, Step};
@@ -17,7 +17,7 @@
 //!
 //! # fn main() -> Result<(), zephyr_core::error::ZephyrError> {
 //! let version = install_vanilla_with_progress(
-//!     "1.21.4", "libraries", "versions/1.21.4/natives", "assets", "versions/1.21.4", Console,
+//!     "1.21.4", "生存服", "libraries", "versions/生存服/natives", "assets", "versions", Console,
 //! )?;
 //! println!("已安装到 {}", version.client_jar.display());
 //! # Ok(())
@@ -51,41 +51,44 @@ pub struct InstalledVersion {
     pub asset_index: PathBuf,
 }
 
-/// 按官方版本 ID 同步安装原版客户端，校验并复用已有文件。
+/// 将官方版本 `id` 同步安装到 `<versions>/<name>/`，校验并复用已有文件。
+/// `name` 必须是单个目录名，也可以直接使用版本号。
 pub fn install_vanilla(
     id: &str,
+    name: &str,
     libraries: impl AsRef<Path>,
     natives: impl AsRef<Path>,
     assets: impl AsRef<Path>,
-    game: impl AsRef<Path>,
+    versions: impl AsRef<Path>,
 ) -> Result<InstalledVersion, ZephyrError> {
-    install_vanilla_with_progress(id, libraries, natives, assets, game, NoProgress)
+    install_vanilla_with_progress(id, name, libraries, natives, assets, versions, NoProgress)
 }
 
 /// 同 [`install_vanilla`]，通过 [`Progress`] 报告当前阶段及已完成的阶段数。
 /// 大批量下载期间，阶段名称还包含已处理的文件数。只有全部安装成功才会达到 100%。
 pub fn install_vanilla_with_progress(
     id: &str,
+    name: &str,
     libraries: impl AsRef<Path>,
     natives: impl AsRef<Path>,
     assets: impl AsRef<Path>,
-    game: impl AsRef<Path>,
+    versions: impl AsRef<Path>,
     progress: impl Progress,
 ) -> Result<InstalledVersion, ZephyrError> {
     let paths = Paths {
         libraries: libraries.as_ref(),
         natives: natives.as_ref(),
         assets: assets.as_ref(),
-        game: game.as_ref(),
+        versions: versions.as_ref(),
     };
-    install(id, &paths, progress, MANIFEST_URL, ASSET_BASE)
+    install(id, name, &paths, progress, MANIFEST_URL, ASSET_BASE)
 }
 
 struct Paths<'a> {
     libraries: &'a Path,
     natives: &'a Path,
     assets: &'a Path,
-    game: &'a Path,
+    versions: &'a Path,
 }
 
 type InstallResult<T> = Result<T, ZephyrError>;
@@ -152,13 +155,13 @@ fn metadata(
                 .download_to_memory(&entry.url)
                 .map_err(ZephyrError::DownloadError)?;
             if !files::sha1(&data).eq_ignore_ascii_case(&entry.sha1) {
-                return Err(invalid(format!("SHA-1 mismatch for {id}.json")));
+                return Err(invalid(format!("SHA-1 mismatch for version {id}")));
             }
             data
         }
     };
     let version: Version = serde_json::from_slice(&bytes)
-        .map_err(|e| invalid(format!("invalid version {id}.json: {e}")))?;
+        .map_err(|e| invalid(format!("invalid metadata for version {id}: {e}")))?;
     if version.id != *id {
         return Err(invalid(format!(
             "expected version {id}, found {}",
@@ -170,16 +173,19 @@ fn metadata(
 
 fn install(
     id: &str,
+    name: &str,
     paths: &Paths<'_>,
     progress: impl Progress,
     manifest_url: &str,
     asset_base: &str,
 ) -> InstallResult<InstalledVersion> {
-    let report = |current, name: &str| {
-        progress.update(VariableNameStep::<InstalledVersion>::new(name, current, 7));
+    let report = |current, stage: &str| {
+        progress.update(VariableNameStep::<InstalledVersion>::new(stage, current, 7));
     };
     report(0, "version manifest");
     files::check_name(id)?;
+    files::check_name(name)?;
+    let game = files::child(paths.versions, name)?;
     let entry = MinecraftVersions::fetch(manifest_url)?
         .versions
         .into_iter()
@@ -192,9 +198,9 @@ fn install(
             .with_parallelism(8)
             .with_timeout(Duration::from_secs(180)),
     );
-    let version_json = files::child(paths.game, &format!("{id}.json"))?;
+    let version_json = files::child(&game, &format!("{name}.json"))?;
     let (version, new_json) = metadata(&pool, &entry, &version_json)?;
-    for dir in [paths.game, paths.libraries, paths.natives, paths.assets] {
+    for dir in [game.as_path(), paths.libraries, paths.natives, paths.assets] {
         fs::create_dir_all(dir).map_err(|e| invalid(format!("{}: {e}", dir.display())))?;
     }
     let artifacts = libraries::select(version.libraries)?;
@@ -212,7 +218,7 @@ fn install(
         paths.assets,
         &format!("indexes/{}.json", version.asset_index.id),
     )?;
-    let client_jar = files::child(paths.game, &format!("{id}.jar"))?;
+    let client_jar = files::child(&game, &format!("{name}.jar"))?;
     let mut client = vec![(client_jar.clone(), version.downloads.client)];
     if let Some(config) = version.logging.and_then(|log| log.client) {
         files::check_name(&config.file.id)?;
@@ -246,7 +252,8 @@ fn install(
     report(6, "assets");
     assets::install(
         &pool,
-        paths,
+        paths.assets,
+        &game,
         &asset_index,
         &version.asset_index.id,
         asset_base,

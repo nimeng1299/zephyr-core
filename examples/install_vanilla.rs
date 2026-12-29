@@ -1,8 +1,9 @@
-//! 从项目根目录运行。默认将最新稳定版安装到 target 下，也可指定版本号和四个目录。
+//! 从项目根目录运行。默认将最新稳定版安装到 target 下，也可指定版本号、安装名和四个目录。
 //! ```text
 //! cargo run --example install_vanilla
 //! cargo run --example install_vanilla -- 1.21.4
-//! cargo run --example install_vanilla -- 1.21.4 .minecraft/libraries .minecraft/versions/1.21.4/natives .minecraft/assets .minecraft/versions/1.21.4
+//! cargo run --example install_vanilla -- 1.21.4 生存服
+//! cargo run --example install_vanilla -- 1.21.4 生存服 .minecraft/libraries .minecraft/versions/生存服/natives .minecraft/assets .minecraft/versions
 //! ```
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressFinish, ProgressStyle};
@@ -66,20 +67,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             get_minecraft_versions()?.latest.release
         }
     };
+    let name = match args.next() {
+        Some(name) => name
+            .into_string()
+            .map_err(|_| "安装名必须是有效的 UTF-8 字符串")?,
+        None => id.clone(),
+    };
     let mut paths: Vec<_> = args.map(PathBuf::from).collect();
     if paths.is_empty() {
-        let game = PathBuf::from("target/versions").join(&id);
+        let versions = PathBuf::from("target/versions");
         paths = vec![
             "target/libraries".into(),
-            game.join("natives"),
+            versions.join(&name).join("natives"),
             "target/assets".into(),
-            game,
+            versions,
         ];
     }
-    let [libraries, natives, assets, game] = paths.as_slice() else {
-        return Err("用法 cargo run --example install_vanilla -- [版本号 [<libraries> <natives> <assets> <游戏目录>]]".into());
+    let [libraries, natives, assets, versions] = paths.as_slice() else {
+        return Err("用法 cargo run --example install_vanilla -- [版本号 [安装名 [<libraries> <natives> <assets> <versions>]]]".into());
     };
-    let version = install_vanilla_with_progress(&id, libraries, natives, assets, game, progress)?;
+    let version =
+        install_vanilla_with_progress(&id, &name, libraries, natives, assets, versions, progress)?;
     println!("版本信息 {}", version.version_json.display());
     println!("客户端   {}", version.client_jar.display());
     println!("资源索引 {}", version.asset_index.display());

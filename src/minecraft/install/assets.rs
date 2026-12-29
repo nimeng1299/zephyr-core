@@ -1,4 +1,4 @@
-use super::{Download, InstallResult, Paths, files, invalid};
+use super::{Download, InstallResult, files, invalid};
 use crate::api::download::DownloadPool;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -23,7 +23,8 @@ pub(super) struct Object {
 
 pub(super) fn install(
     pool: &DownloadPool,
-    paths: &Paths<'_>,
+    assets: &Path,
+    game: &Path,
     index: &Path,
     id: &str,
     base: &str,
@@ -32,7 +33,7 @@ pub(super) fn install(
     let file = File::open(index).map_err(|e| invalid(format!("{}: {e}", index.display())))?;
     let index: AssetIndex = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| invalid(format!("invalid asset index {id}: {e}")))?;
-    let objects = files::child(paths.assets, "objects")?;
+    let objects = files::child(assets, "objects")?;
     let mut downloads = Vec::with_capacity(index.objects.len());
     let mut copies = Vec::new();
     for (name, object) in index.objects {
@@ -42,11 +43,11 @@ pub(super) fn install(
         let source = files::child(&objects, &relative)?;
         // Legacy indexes can refer to a single object by multiple logical names.
         if index.virtual_assets {
-            let target = files::child(paths.assets, &format!("virtual/{id}/{name}"))?;
+            let target = files::child(assets, &format!("virtual/{id}/{name}"))?;
             copies.push((source.clone(), target));
         }
         if index.map_to_resources {
-            let target = files::child(paths.game, &format!("resources/{name}"))?;
+            let target = files::child(game, &format!("resources/{name}"))?;
             copies.push((source.clone(), target));
         }
         downloads.push((
